@@ -1,127 +1,12 @@
-jackson12345242
-eldo
-Repository navigation
-Code
-Issues
-Pull requests
-Agents
-Actions
-Projects
-Wiki
-Security and quality
-Insights
-Settings
-eldo
-/
-bot.py
-in
-main
-
-Edit
-
-Preview
-Indent mode
-
-Spaces
-Indent size
-
-4
-Line wrap mode
-
-No wrap
-Editing bot.py file contents
-1
-2
-3
-4
-5
-6
-7
-8
-9
-10
-11
-12
-13
-14
-15
-16
-17
-18
-19
-20
-21
-22
-23
-24
-25
-26
-27
-28
-29
-30
-31
-32
-33
-34
-35
-36
-37
-38
-39
-40
-41
-42
-43
-44
-45
-46
-47
-48
-49
-50
-51
-52
-53
-54
-55
-56
-57
-58
-59
-60
-61
-62
-63
-64
-65
-66
-67
-68
-69
-70
-71
-72
-73
-74
-75
-76
-77
-78
-79
-80
-81
-82
-83
-84
-85
-86
 """DMs you on Discord when an Eldorado order arrives or changes state."""
 import asyncio
+import io
 import json
 import logging
 import os
+import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
@@ -136,6 +21,8 @@ CLIENT_SECRET = os.environ["ELDORADO_CLIENT_SECRET"]
 OWNER_ID = int(os.getenv("OWNER_ID", "645395932812279844"))
 POLL_SECONDS = max(15, int(os.getenv("POLL_SECONDS", "30")))
 STATE_FILE = Path(os.getenv("STATE_FILE", "orders_state.json"))
+PREVIEW = os.getenv("PREVIEW", "").lower() == "true"
+IMAGE_BASE = os.getenv("IMAGE_BASE", "https://fileserviceusprod.blob.core.windows.net/offerimages/")
 
 BASE = "https://www.eldorado.gg"
 TOKEN_PATH = "/api/authentication/seller/token"
@@ -145,11 +32,11 @@ ORDER_PATH = "/api/v1/orders/me/{}"
 FINAL_STATES = {"Completed", "Canceled"}
 LABELS = {
     "Paid": ("🛒 Paid, automatic delivery in progress", 0xF1C40F),
-    "Delivered": ("📦 Delivered, waiting for buyer to confirm", 0x3498DB),
+    "Delivered": ("📦 Delivered", 0x3498DB),
     "Received": ("✅ Buyer confirmed receipt", 0x2ECC71),
-    "Completed": ("💰 Order completed", 0x27AE60),
-    "Disputed": ("⚠️ Order disputed", 0xE74C3C),
-    "Canceled": ("❌ Order canceled", 0x95A5A6),
+    "Completed": ("✅ Completed", 0x57F287),
+    "Disputed": ("⚠️ Disputed", 0xE74C3C),
+    "Canceled": ("❌ Canceled", 0x95A5A6),
     "PendingReview": ("🔍 Pending review", 0x9B59B6),
 }
 
@@ -202,4 +89,257 @@ class Eldorado:
                 return data[key]
         raise RuntimeError(f"Unknown order list format, fields: {list(data)}")
 
-Use Control + Shift + m to toggle the tab key moving focus. Alternatively, use esc then tab to move to the next interactive element on the page.
+
+def state_of(order):
+    state = order.get("state")
+    if isinstance(state, dict):
+        state = state.get("state")
+    return state or "Unknown"
+
+
+def parse_time(value):
+    try:
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    except (AttributeError, ValueError):
+        return None
+
+
+def stamp(value):
+    """Discord timestamp: shows in the reader's own time zone."""
+    t = parse_time(value)
+    return f"{discord.utils.format_dt(t, 'f')} ({discord.utils.format_dt(t, 'R')})" if t else None
+
+
+def clean(value):
+    return discord.utils.escape_markdown(str(value))
+
+
+def item_details(offer):
+    """Collects brainrot, rarity, mutation, traits and income, where Eldorado sends them."""
+    found = {}
+    entries = []
+    for key in ("tradeEnvironmentValues", "offerAttributeIdValues", "attributes", "offerAttributes"):
+        entries += [e for e in offer.get(key) or [] if isinstance(e, dict)]
+    for entry in entries:
+        name = f"{entry.get('name', '')} {entry.get('id', '')}".lower()
+        raw = entry.get("values", entry.get("value"))
+        values = []
+        for v in raw if isinstance(raw, list) else [raw]:
+            if isinstance(v, dict):
+                v = v.get("name") or v.get("value") or v.get("id")
+            if isinstance(v, str) and entry.get("id"):
+                v = v.removeprefix(f"{entry['id']}-")
+            if v not in (None, ""):
+                values.append(v)
+        if not values:
+            continue
+        if "mutation" in name:
+            found["Mutation"] = ", ".join(map(str, values))
+        elif "trait" in name:
+            found["Traits"] = ", ".join(map(str, values))
+        elif "rarity" in name:
+            found["rarity"] = str(values[0])
+        elif "brainrot" in name and str(entry.get("name", "")).lower() == "brainrot":
+            found["brainrot"] = str(values[0])
+        elif isinstance(values[0], (int, float)) and ("numeric" in name or "income" in name):
+            number = values[0]
+            for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+                if number >= size:
+                    found["Income"] = f"${number / size:g}{unit}/s"
+                    break
+    return found
+
+
+def image_url(offer):
+    image = offer.get("mainOfferImage") or {}
+    path = image.get("smallImage") or image.get("largeImage") if isinstance(image, dict) else None
+    if not path:
+        return None
+    return path if path.startswith("http") else IMAGE_BASE + path.split("/")[-1]
+
+
+def money(value):
+    if not isinstance(value, dict) or value.get("amount") is None:
+        return None
+    symbol = "$" if value.get("currency") == "USD" else f"{value.get('currency', '')} "
+    return f"{symbol}{float(value['amount']):,.2f}"
+
+
+def card(color, *blocks, thumbnail=None):
+    """A Components V2 message. Blocks are separated by divider lines."""
+    view = discord.ui.LayoutView()
+    box = discord.ui.Container(accent_colour=color)
+    for i, block in enumerate(b for b in blocks if b):
+        if i:
+            box.add_item(discord.ui.Separator())
+        text = discord.ui.TextDisplay(block[:1500])
+        if i == 0 and thumbnail:
+            box.add_item(discord.ui.Section(text, accessory=discord.ui.Thumbnail(thumbnail)))
+        else:
+            box.add_item(text)
+    view.add_item(box)
+    return view
+
+
+def lines(*pairs):
+    return "\n".join(f"**{label}:** {value}" for label, value in pairs if value)
+
+
+def order_card(order, state, old_state=None, preview=False):
+    label, color = LABELS.get(state, (state, 0x7289DA))
+    offer = order.get("orderOfferDetails") or {}
+    item = item_details(offer)
+    if preview:
+        heading = "🧪 Preview, not a new sale"
+    elif old_state is None:
+        heading = "🔔 New sale"
+    else:
+        heading = "🔄 Order update"
+    title = item.get("brainrot") or offer.get("offerTitle") or "Order"
+    header = f"-# {heading}\n## {clean(title)}"
+    if item.get("rarity"):
+        header += f"\n-# {clean(item['rarity'])}"
+
+    total, fee = order.get("totalPrice"), (order.get("sellerPayments") or {}).get("sellerFees")
+    earned = None
+    if money(total) and money(fee) and total.get("currency") == fee.get("currency"):
+        net = float(total["amount"]) - float(fee["amount"])
+        earned = money({"amount": net, "currency": total["currency"]}) + " after fees"
+    quantity = order.get("purchaseQuantity")
+    buyer = order.get("buyerUsername")
+
+    changed = (order.get("state") or {}).get("createdDate") if isinstance(order.get("state"), dict) else None
+    status = label + (f" (was {old_state})" if old_state else "")
+    return card(
+        color,
+        header,
+        lines(*((k, clean(item[k])) for k in ("Mutation", "Traits", "Income") if k in item)),
+        lines(("Price", money(total)), ("You get", earned),
+              ("Quantity", quantity if quantity and quantity > 1 else None),
+              ("Buyer", clean(buyer) if buyer else None)),
+        lines(("Status", status), ("Updated", stamp(changed)),
+              ("Sold", stamp(order.get("createdDate")))),
+        f"-# Order {order['id']}",
+        thumbnail=image_url(offer),
+    )
+
+
+def notice(color, text):
+    now = discord.utils.format_dt(discord.utils.utcnow(), "R")
+    return card(color, f"{text}\n-# {now}")
+
+
+def redact(data):
+    if isinstance(data, dict):
+        return {k: "[hidden]" if re.search("password|secret|token|email|credential|cookie", k, re.I)
+                else redact(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [redact(v) for v in data]
+    return data
+
+
+async def send_preview(api, owner):
+    """Sends the newest order as a card, plus the raw data Eldorado returned for it."""
+    orders = await api.recent_orders()
+    if not orders:
+        await owner.send(view=notice(0x95A5A6, "🧪 No orders to preview yet."))
+        return
+    order = await api.get(ORDER_PATH.format(orders[0]["id"]))
+    await owner.send(view=order_card(order, state_of(order), preview=True))
+    raw = json.dumps(redact(order), indent=2).encode()
+    view = discord.ui.LayoutView()
+    view.add_item(discord.ui.TextDisplay("Raw order data:"))
+    view.add_item(discord.ui.File("attachment://order.json"))
+    await owner.send(view=view, file=discord.File(io.BytesIO(raw), "order.json"))
+
+
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return None  # first run
+
+
+def save_state(state):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(STATE_FILE)
+
+
+async def check(api, owner, known):
+    """One polling pass. Returns the updated {order_id: state} map."""
+    orders = {o["id"]: o for o in await api.recent_orders()}
+
+    if known is None:
+        known = {oid: state_of(o) for oid, o in orders.items()}
+        await owner.send(view=notice(0x3498DB, f"### 👀 Watching your Eldorado orders\n{len(known)} existing orders loaded"))
+        save_state(known)
+        return known
+
+    # Re-check unfinished orders that have dropped off the newest 50.
+    for oid, old in list(known.items()):
+        if oid not in orders and old not in FINAL_STATES:
+            try:
+                orders[oid] = await api.get(ORDER_PATH.format(oid))
+            except RuntimeError as e:
+                log.warning("Could not re-check order %s: %s", oid, e)
+
+    # Oldest first, so DMs arrive in order.
+    for oid, order in reversed(list(orders.items())):
+        new, old = state_of(order), known.get(oid)
+        if new == old:
+            continue
+        try:  # the single-order reply has the full item details
+            order = await api.get(ORDER_PATH.format(oid))
+            new = state_of(order)
+        except RuntimeError as e:
+            log.warning("No details for order %s: %s", oid, e)
+        await owner.send(view=order_card(order, new, old))
+        known[oid] = new
+        save_state(known)  # saved only after the DM went through
+    return known
+
+
+class Bot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.default())
+        self.watcher = None
+
+    async def setup_hook(self):
+        self.watcher = asyncio.create_task(self.watch())
+
+    async def watch(self):
+        await self.wait_until_ready()
+        owner = await self.fetch_user(OWNER_ID)
+        known, failures = load_state(), 0
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            api = Eldorado(session)
+            if PREVIEW:
+                try:
+                    await send_preview(api, owner)
+                except Exception:
+                    log.exception("Preview failed")
+            while not self.is_closed():
+                try:
+                    known = await check(api, owner, known)
+                    if failures >= 5:
+                        await owner.send(view=notice(0x2ECC71, "✅ Eldorado connection is working again"))
+                    failures = 0
+                except discord.Forbidden:
+                    log.error("Can't DM you. Share a server with the bot and allow DMs.")
+                except Exception as e:
+                    failures += 1
+                    log.exception("Check failed")
+                    if failures == 5:
+                        try:
+                            await owner.send(view=notice(0xE74C3C, f"### ⚠️ I can't check your orders\n`{str(e)[:300]}`"))
+                        except discord.HTTPException:
+                            log.exception("Could not send the warning DM")
+                # Back off while failing, up to 5 minutes.
+                await asyncio.sleep(min(POLL_SECONDS * (failures + 1), 300))
+
+
+if __name__ == "__main__":
+    Bot().run(DISCORD_TOKEN, root_logger=True)
