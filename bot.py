@@ -1,3 +1,121 @@
+jackson12345242
+eldo
+Repository navigation
+Code
+Issues
+Pull requests
+Agents
+Actions
+Projects
+Wiki
+Security and quality
+Insights
+Settings
+eldo
+/
+bot.py
+in
+main
+
+Edit
+
+Preview
+Indent mode
+
+Spaces
+Indent size
+
+4
+Line wrap mode
+
+No wrap
+Editing bot.py file contents
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+61
+62
+63
+64
+65
+66
+67
+68
+69
+70
+71
+72
+73
+74
+75
+76
+77
+78
+79
+80
+81
+82
+83
+84
+85
+86
 """DMs you on Discord when an Eldorado order arrives or changes state."""
 import asyncio
 import json
@@ -84,109 +202,4 @@ class Eldorado:
                 return data[key]
         raise RuntimeError(f"Unknown order list format, fields: {list(data)}")
 
-
-def state_of(order):
-    state = order.get("state")
-    if isinstance(state, dict):
-        state = state.get("state")
-    return state or "Unknown"
-
-
-def build_embed(order, state, old_state=None):
-    title, color = LABELS.get(state, (f"Order status: {state}", 0x7289DA))
-    if old_state is None:
-        title = f"🔔 New order: {state}"
-    offer = order.get("orderOfferDetails") or {}
-    price = order.get("totalPrice") or {}
-    embed = discord.Embed(title=title, color=color)
-    embed.description = str(offer.get("offerTitle") or "Order")[:4000]
-    embed.add_field(name="Buyer", value=order.get("buyerUsername") or "Unknown")
-    if price.get("amount") is not None:
-        embed.add_field(name="Total", value=f"{price['amount']} {price.get('currency', '')}")
-    if order.get("purchaseQuantity"):
-        embed.add_field(name="Quantity", value=str(order["purchaseQuantity"]))
-    if old_state:
-        embed.add_field(name="Change", value=f"{old_state} → {state}", inline=False)
-    embed.set_footer(text=f"Order ID: {order['id']}")
-    return embed
-
-
-def load_state():
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text())
-    return None  # first run
-
-
-def save_state(state):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state))
-    tmp.replace(STATE_FILE)
-
-
-async def check(api, owner, known):
-    """One polling pass. Returns the updated {order_id: state} map."""
-    orders = {o["id"]: o for o in await api.recent_orders()}
-
-    if known is None:
-        known = {oid: state_of(o) for oid, o in orders.items()}
-        await owner.send(f"👀 Now watching your Eldorado orders ({len(known)} existing orders loaded).")
-        save_state(known)
-        return known
-
-    # Re-check unfinished orders that have dropped off the newest 50.
-    for oid, old in list(known.items()):
-        if oid not in orders and old not in FINAL_STATES:
-            try:
-                orders[oid] = await api.get(ORDER_PATH.format(oid))
-            except RuntimeError as e:
-                log.warning("Could not re-check order %s: %s", oid, e)
-
-    # Oldest first, so DMs arrive in order.
-    for oid, order in reversed(list(orders.items())):
-        new, old = state_of(order), known.get(oid)
-        if new == old:
-            continue
-        await owner.send(embed=build_embed(order, new, old))
-        known[oid] = new
-        save_state(known)  # saved only after the DM went through
-    return known
-
-
-class Bot(discord.Client):
-    def __init__(self):
-        super().__init__(intents=discord.Intents.default())
-        self.watcher = None
-
-    async def setup_hook(self):
-        self.watcher = asyncio.create_task(self.watch())
-
-    async def watch(self):
-        await self.wait_until_ready()
-        owner = await self.fetch_user(OWNER_ID)
-        known, failures = load_state(), 0
-        timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            api = Eldorado(session)
-            while not self.is_closed():
-                try:
-                    known = await check(api, owner, known)
-                    if failures >= 5:
-                        await owner.send("✅ Eldorado connection is working again.")
-                    failures = 0
-                except discord.Forbidden:
-                    log.error("Can't DM you. Share a server with the bot and allow DMs.")
-                except Exception as e:
-                    failures += 1
-                    log.exception("Check failed")
-                    if failures == 5:
-                        try:
-                            await owner.send(f"⚠️ I can't check your orders: `{str(e)[:300]}`")
-                        except discord.HTTPException:
-                            log.exception("Could not send the warning DM")
-                # Back off while failing, up to 5 minutes.
-                await asyncio.sleep(min(POLL_SECONDS * (failures + 1), 300))
-
-
-if __name__ == "__main__":
-    Bot().run(DISCORD_TOKEN, root_logger=True)
+Use Control + Shift + m to toggle the tab key moving focus. Alternatively, use esc then tab to move to the next interactive element on the page.
