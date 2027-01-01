@@ -18,6 +18,29 @@ ACCOUNTS = dict(p.strip().split(":", 1) for p in os.getenv("ACCOUNTS", "").split
 SOLD_FILE = core.STATE_FILE.with_name("offer_accounts.json")
 
 
+ACCOUNTS_FILE = core.STATE_FILE.with_name("accounts.json")
+try:
+    ACCOUNTS.update(json.loads(ACCOUNTS_FILE.read_text()))
+except (OSError, ValueError):
+    pass
+
+
+def remember_account(username, link):
+    ACCOUNTS[username] = link
+    ACCOUNTS_FILE.write_text(json.dumps(ACCOUNTS))
+
+
+async def find_links(api):
+    """Delivery account IDs used by current listings, each with one example title."""
+    data = await api.request("GET", OFFERS + "?gameId=259&category=CustomItem&pageSize=50&pageIndex=1")
+    found = {}
+    for offer in data["results"]:
+        for link in offer.get("robloxAccountLinkIds") or [offer.get("robloxAccountLinkId")]:
+            if link:
+                found.setdefault(link, offer.get("offerTitle") or "listing")
+    return found
+
+
 def account_for(offer_id):
     try:
         return json.loads(SOLD_FILE.read_text()).get(str(offer_id))
@@ -234,11 +257,23 @@ def setup(client):
     async def list_item(interaction: discord.Interaction, picture: discord.Attachment,
                         price: app_commands.Range[float, 0.01], account: str = None,
                         name: str = None, mutation: str = None, income: str = None,
-                        traits: str = None, quantity: app_commands.Range[int, 1] = 1):
+                        traits: str = None, quantity: app_commands.Range[int, 1] = 1,
+                        account_id: str = None):
         await interaction.response.defer()
         try:
-            if account and account not in ACCOUNTS:
-                raise ValueError("Unknown account. Run /accounts and set the ACCOUNTS variable.")
+            if account:
+                account = account.strip()
+                known = next((a for a in ACCOUNTS if a.lower() == account.lower()), None)
+                if account_id:
+                    if account_id not in await find_links(client.api):
+                        raise ValueError("Pick account_id from the list.")
+                    account = known or account
+                    remember_account(account, account_id)
+                elif known:
+                    account = known
+                else:
+                    raise ValueError(f"First time using “{account}”: run /list again and also pick account_id. "
+                                     "I’ll remember it after that.")
             mime = (picture.content_type or "").split(";")[0]
             if mime not in ("image/png", "image/jpeg", "image/webp") or picture.size > 5_000_000:
                 raise ValueError("Send a PNG, JPG or WebP picture under 5 MB.")
@@ -261,6 +296,14 @@ def setup(client):
     async def accounts_list(interaction, current):
         return [app_commands.Choice(name=a, value=a) for a in ACCOUNTS if current.lower() in a.lower()][:25]
 
+    @list_item.autocomplete("account_id")
+    async def link_ids(interaction, current):
+        if interaction.user.id != core.OWNER_ID:
+            return []
+        found = await find_links(client.api)
+        return [app_commands.Choice(name=f"used by: {title}"[:100], value=link)
+                for link, title in found.items() if current.lower() in title.lower()][:25]
+
     @tree.command(name="orders", description="Your 10 newest orders")
     @app_commands.check(owner_only)
     async def orders(interaction: discord.Interaction):
@@ -278,12 +321,7 @@ def setup(client):
     @app_commands.check(owner_only)
     async def accounts(interaction: discord.Interaction):
         await interaction.response.defer()
-        found = {}
-        data = await client.api.request("GET", OFFERS + "?gameId=259&category=CustomItem&pageSize=50&pageIndex=1")
-        for offer in data["results"]:
-            for link in offer.get("robloxAccountLinkIds") or [offer.get("robloxAccountLinkId")]:
-                if link:
-                    found.setdefault(link, offer.get("offerTitle"))
+        found = await find_links(client.api)
         text = "\n\n".join(f"`{link}`\n-# used by: {core.clean(t)}" for link, t in found.items())
         await interaction.followup.send(view=core.card(
             0x3498DB, "## Delivery accounts", text or "None found. Set one listing to automatic on Eldorado first."))
