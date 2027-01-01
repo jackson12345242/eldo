@@ -15,6 +15,7 @@ CATALOG = "/api/library/259/CustomItem"
 AI_KEY = os.getenv("GEMINI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL", "gemini-3.8-flash")
 BACKUP_MODEL = os.getenv("AI_BACKUP_MODEL", "gemini-3.5-flash-lite")
+FEE_PERCENT = float(os.getenv("FEE_PERCENT", "21"))  # Eldorado fee plus exchange
 DESCRIPTION = os.getenv("LIST_DESCRIPTION", "Fast automatic delivery. Message me with any questions.")
 # ACCOUNTS=main:link-id,alt:link-id  (get the IDs with /accounts)
 ACCOUNTS = dict(p.strip().split(":", 1) for p in os.getenv("ACCOUNTS", "").split(",") if ":" in p)
@@ -239,7 +240,12 @@ def build(draft, catalog):
     """Validates the draft against Eldorado's lists. Returns (title, payload without image)."""
     name = match(draft["name"], catalog["items"], "brainrot")
     traits = [match(t, catalog["traits"], "trait") for t in draft["traits"]]
-    mutation = match(draft["mutation"], catalog["mutation"], "mutation") if draft["mutation"] else None
+    wanted = str(draft["mutation"] or "").strip()
+    plain = next((m for m in catalog["mutation"] if m.lower() in ("none", "normal", "default")), None)
+    if wanted.lower() in ("", "none", "null"):
+        mutation = plain  # Eldorado's own "no mutation" option, if it has one
+    else:
+        mutation = match(wanted, catalog["mutation"], "mutation")
     income = parse_income(draft["income"])
     draft.update(name=name, traits=traits, mutation=mutation)
 
@@ -256,7 +262,7 @@ def build(draft, catalog):
 
     shown = draft["income"].upper().replace("/S", "/s").lstrip("$")
     shown = shown if shown.endswith("/s") else shown + "/s"
-    title = " ".join(filter(None, [mutation if mutation not in ("None", "Normal") else None, name]))
+    title = " ".join(filter(None, [mutation if mutation != plain else None, name]))
     title += f" | ${shown}" + (f" | {', '.join(traits)}" if traits else "")
     account = draft["account"]
     payload = {
@@ -328,9 +334,10 @@ class Confirm(ui.LayoutView):
         box.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://item.png")))
         box.add_item(ui.Separator())
         box.add_item(ui.TextDisplay(core.lines(
-            ("Brainrot", draft["name"]), ("Mutation", draft["mutation"]),
+            ("Brainrot", draft["name"]), ("Mutation", draft["mutation"] or "None"),
             ("Traits", ", ".join(draft["traits"]) or "None"), ("Income", draft["income"]),
-            ("Price", f"${draft['price']:,.2f}"), ("Quantity", draft["quantity"]),
+            ("Price", f"${draft['price']:,.2f}"),
+            ("You get", f"${draft['price'] * (1 - FEE_PERCENT / 100):,.2f} each, after {FEE_PERCENT:g}% fees"), ("Quantity", draft["quantity"]),
             ("Delivery", f"Automatic from {draft['account']}" if draft["account"] else "Manual, 20 minutes"))))
         names = sorted(catalog["traits"])
         for start in range(0, min(len(names), 75), 25):
