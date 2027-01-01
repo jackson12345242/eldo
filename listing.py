@@ -1,5 +1,5 @@
 """/list (screenshot to listing), /orders and /accounts."""
-import base64, difflib, io, json, logging, os, re
+import asyncio, base64, difflib, io, json, logging, os, re
 from pathlib import Path
 
 import discord
@@ -12,6 +12,7 @@ OFFERS = "/api/v1/item-management/me/offers"
 CATALOG = "/api/library/259/CustomItem"
 AI_KEY = os.getenv("GEMINI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL", "gemini-3.8-flash")
+BACKUP_MODEL = os.getenv("AI_BACKUP_MODEL", "gemini-3.5-flash-lite")
 DESCRIPTION = os.getenv("LIST_DESCRIPTION", "Fast automatic delivery. Message me with any questions.")
 # ACCOUNTS=main:link-id,alt:link-id  (get the IDs with /accounts)
 ACCOUNTS = dict(p.strip().split(":", 1) for p in os.getenv("ACCOUNTS", "").split(",") if ":" in p)
@@ -109,13 +110,22 @@ async def read_picture(session, data, mime, catalog):
                 {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
                 {"text": prompt}]}],
             "generationConfig": {"response_mime_type": "application/json"}}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent"
-    async with session.post(url, json=body, headers={"x-goog-api-key": AI_KEY}) as r:
-        if r.status == 429:
-            raise ValueError("Free Gemini limit reached. Wait a bit, or type the details into /list.")
-        if r.status != 200:
-            raise ValueError(f"Picture reading failed (HTTP {r.status}): {(await r.text())[:300]}")
-        reply = await r.json()
+    reply, status = None, None
+    # Busy or rate limited: wait, retry, then try the lighter backup model.
+    for model, wait in ((AI_MODEL, 0), (AI_MODEL, 3), (BACKUP_MODEL, 0), (BACKUP_MODEL, 5)):
+        await asyncio.sleep(wait)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        async with session.post(url, json=body, headers={"x-goog-api-key": AI_KEY}) as r:
+            status = r.status
+            if status == 200:
+                reply = await r.json()
+                break
+            log.warning("Gemini %s returned HTTP %s", model, status)
+            if status not in (429, 500, 503):
+                raise ValueError(f"Picture reading failed (HTTP {status}): {(await r.text())[:300]}")
+    if reply is None:
+        raise ValueError(f"Gemini is busy or at its limit (HTTP {status}). Try again soon, "
+                         "or run /list with name, income, mutation and traits filled in.")
     parts = reply.get("candidates", [{}])[0].get("content", {}).get("parts", [])
     text = "".join(p.get("text", "") for p in parts)
     found = re.search(r"\{.*\}", text, re.S)
@@ -281,7 +291,13 @@ def setup(client):
                 raise ValueError("Send a PNG, JPG or WebP picture under 5 MB.")
             data = await picture.read()
             catalog = await load_catalog(client.api)
-            seen = await read_picture(client.api.session, data, mime, catalog) if AI_KEY else {}
+            seen = {}
+            if AI_KEY:
+                try:
+                    seen = await read_picture(client.api.session, data, mime, catalog)
+                except ValueError:
+                    if not (name and income):
+                        raise
             draft = {"name": name or seen.get("name"), "income": income or seen.get("income"),
                      "mutation": mutation or seen.get("mutation"), "price": price,
                      "traits": [t.strip() for t in traits.split(",")] if traits else seen.get("traits") or [],
