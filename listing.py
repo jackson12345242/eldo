@@ -105,6 +105,8 @@ async def read_picture(session, data, mime, catalog):
     prompt = ("This is a Steal a Brainrot item screenshot. Reply with JSON only: "
               '{"name": str, "mutation": str or null, "income": str like "1.8B/s", "traits": [str]}. '
               "Only include what you can clearly see. Never guess a trait. "
+              "The green dollar amount under the income (such as $10B) is the buy price, NOT a trait. "
+              "Traits are only the small icons above the name; never take a trait from label text. "
               "Read only the label of the front, centered item and ignore its neighbors. "
               "Set mutation only if the mutation name is written on that label; "
               "never infer it from colors, otherwise use null. "
