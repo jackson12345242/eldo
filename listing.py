@@ -10,8 +10,8 @@ import bot as core
 log = logging.getLogger("listing")
 OFFERS = "/api/v1/item-management/me/offers"
 CATALOG = "/api/library/259/CustomItem"
-AI_KEY = os.getenv("ANTHROPIC_API_KEY")
-AI_MODEL = os.getenv("AI_MODEL", "claude-sonnet-5-6")
+AI_KEY = os.getenv("GEMINI_API_KEY")
+AI_MODEL = os.getenv("AI_MODEL", "gemini-3.8-flash")
 DESCRIPTION = os.getenv("LIST_DESCRIPTION", "Fast automatic delivery. Message me with any questions.")
 # ACCOUNTS=main:link-id,alt:link-id  (get the IDs with /accounts)
 ACCOUNTS = dict(p.strip().split(":", 1) for p in os.getenv("ACCOUNTS", "").split(",") if ":" in p)
@@ -80,16 +80,19 @@ async def read_picture(session, data, mime, catalog):
               '{"name": str, "mutation": str or null, "income": str like "1.8B/s", "traits": [str]}. '
               "Only include what you can clearly see. Never guess a trait. "
               f"Mutations: {list(catalog['mutation'])}. Traits: {list(catalog['traits'])}.")
-    body = {"model": AI_MODEL, "max_tokens": 1000, "messages": [{"role": "user", "content": [
-        {"type": "image", "source": {"type": "base64", "media_type": mime,
-                                     "data": base64.b64encode(data).decode()}},
-        {"type": "text", "text": prompt}]}]}
-    headers = {"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"}
-    async with session.post("https://api.anthropic.com/v1/messages", json=body, headers=headers) as r:
+    body = {"contents": [{"parts": [
+                {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
+                {"text": prompt}]}],
+            "generationConfig": {"response_mime_type": "application/json"}}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent"
+    async with session.post(url, json=body, headers={"x-goog-api-key": AI_KEY}) as r:
+        if r.status == 429:
+            raise ValueError("Free Gemini limit reached. Wait a bit, or type the details into /list.")
         if r.status != 200:
-            raise ValueError(f"Picture reading failed (HTTP {r.status})")
+            raise ValueError(f"Picture reading failed (HTTP {r.status}): {(await r.text())[:300]}")
         reply = await r.json()
-    text = "".join(b.get("text", "") for b in reply["content"])
+    parts = reply.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    text = "".join(p.get("text", "") for p in parts)
     found = re.search(r"\{.*\}", text, re.S)
     return json.loads(found[0]) if found else {}
 
