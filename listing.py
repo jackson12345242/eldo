@@ -5,6 +5,7 @@ from pathlib import Path
 import aiohttp
 import discord
 from discord import app_commands, ui
+from PIL import Image, ImageDraw
 
 import bot as core
 
@@ -102,45 +103,128 @@ def income_range(value, ranges):
     return best
 
 
-async def read_picture(session, data, mime, catalog):
-    prompt = ("This is a Steal a Brainrot item screenshot. Reply with JSON only: "
-              '{"name": str, "mutation": str or null, "income": str like "1.8B/s", "traits": [str]}. '
-              "Only include what you can clearly see. Never guess a trait. "
-              "The green dollar amount under the income (such as $10B) is the buy price, NOT a trait. "
-              "Traits are only the small icons above the name; never take a trait from label text. "
-              "Read only the label of the front, centered item and ignore its neighbors. "
-              "Set mutation only if the mutation name is written on that label; "
-              "never infer it from colors, otherwise use null. "
-              f"Mutations: {list(catalog['mutation'])}. Traits: {list(catalog['traits'])}.")
-    body = {"contents": [{"parts": [
-                {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
-                {"text": prompt}]}],
-            "generationConfig": {"response_mime_type": "application/json"}}
-    reply, status = None, None
-    # Busy or rate limited: wait, retry, then try the lighter backup model.
+# What each trait looks like on the model (summarised from sabwiki.com/traits).
+LOOKS = (
+    "Comet-struck: yellow and blue sparks streaming across the body. Explosive: small orange explosion bursts all around. "
+    "Fire: body is burning with flames. Fireworks: multicolour star bursts. Galactic: deep purple space aura. "
+    "Glitched: distorted glitch artifacts. Disco: pulsing neon glow. Snowy: snowflakes on the surface. "
+    "Wet: water drops splashing. Nyan: rainbow trail. Matteo Hat: bowler hat. Sombrero: big Mexican hat. "
+    "Taco: taco on the head. UFO: tiny flying saucer above the head. 10B: large text '10B' above it "
+    "(NOT the green $10B price under the income)."
+)
+_sheet = None
+
+
+async def icon_sheet(session):
+    """One labelled picture of every trait icon on SabWiki, used as a reference. None if unavailable."""
+    global _sheet
+    if _sheet:
+        return _sheet
+    try:
+        agent = {"User-Agent": "Mozilla/5.0"}
+        async with session.get("https://sabwiki.com/traits/", headers=agent) as r:
+            page = await r.text()
+        icons = {}
+        for slug, inner in re.findall(r'<a[^>]+href="(?:https://sabwiki\.com)?/traits/([\w-]+)/"[^>]*>(.*?)</a>', page, re.S):
+            src = re.search(r'(?:data-src|src)="(https://[^"]+\.(?:png|jpe?g|webp))', inner)
+            if src:
+                icons[slug] = src[1]
+        limit = asyncio.Semaphore(6)
+
+        async def fetch(slug, url):
+            async with limit, session.get(url, headers=agent) as r:
+                icon = Image.open(io.BytesIO(await r.read())).convert("RGBA")
+                icon.thumbnail((96, 96))
+                return slug, icon
+
+        got = [x for x in await asyncio.gather(*(fetch(*i) for i in icons.items()), return_exceptions=True)
+               if isinstance(x, tuple)]
+        log.info("Loaded %s trait icons", len(got))
+        if not got:
+            return None
+        sheet = Image.new("RGB", (8 * 120, ((len(got) + 7) // 8) * 120), (60, 60, 60))
+        draw = ImageDraw.Draw(sheet)
+        for i, (slug, icon) in enumerate(got):
+            x, y = (i % 8) * 120, (i // 8) * 120
+            sheet.paste(icon, (x + 12, y + 4), icon)
+            draw.text((x + 4, y + 104), slug, fill="white")
+        _sheet = to_part_data(sheet)
+    except Exception:
+        log.exception("Could not load trait icons")
+    return _sheet
+
+
+def to_part_data(image):
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
+def picture(data, mime="image/jpeg"):
+    return {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}}
+
+
+def zoom(data, box):
+    """Crops to the front item (box is ymin, xmin, ymax, xmax on a 0-1000 scale) and enlarges it."""
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    w, h = image.size
+    top, left, bottom, right = box
+    crop = image.crop((max(0, left - 30) * w // 1000, max(0, top - 60) * h // 1000,
+                       min(1000, right + 30) * w // 1000, min(1000, bottom + 20) * h // 1000))
+    scale = 1200 / max(crop.size)
+    return to_part_data(crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.LANCZOS))
+
+
+async def ask_gemini(session, parts):
+    body = {"contents": [{"parts": parts}], "generationConfig": {"response_mime_type": "application/json"}}
+    status = None
     for model, wait in ((AI_MODEL, 0), (AI_MODEL, 3), (BACKUP_MODEL, 0), (BACKUP_MODEL, 5)):
         await asyncio.sleep(wait)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             async with session.post(url, json=body, headers={"x-goog-api-key": AI_KEY},
-                                    timeout=aiohttp.ClientTimeout(total=25)) as r:
+                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
                 status = r.status
                 if status == 200:
                     reply = await r.json()
-                    break
-                log.warning("Gemini %s returned HTTP %s", model, status)
+                    out = reply.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    found = re.search(r"\{.*\}", "".join(p.get("text", "") for p in out), re.S)
+                    return json.loads(found[0]) if found else {}
                 if status not in (429, 500, 503):
                     raise ValueError(f"Picture reading failed (HTTP {status}): {(await r.text())[:300]}")
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             status = type(e).__name__
-            log.warning("Gemini %s failed: %s", model, status)
-    if reply is None:
-        raise ValueError(f"Gemini is busy or at its limit (HTTP {status}). Try again soon, "
-                         "or run /list with name, income, mutation and traits filled in.")
-    parts = reply.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-    text = "".join(p.get("text", "") for p in parts)
-    found = re.search(r"\{.*\}", text, re.S)
-    return json.loads(found[0]) if found else {}
+        log.warning("Gemini %s: %s", model, status)
+    raise ValueError(f"Gemini is busy or at its limit ({status}). Try again soon, "
+                     "or run /list with name, income, mutation and traits filled in.")
+
+
+async def read_picture(session, data, mime, catalog):
+    names = list(catalog["traits"])
+    first = await ask_gemini(session, [{"text":
+        "Steal a Brainrot screenshot. Look only at the front, centered item. Reply with JSON: "
+        '{"name": str, "mutation": str or null, "income": str like "1.8B/s", "traits": [str], '
+        '"box": [ymin, xmin, ymax, xmax] on 0-1000 covering its icon row, label and whole body}. '
+        "Mutation only if written on its label, never from colors. The green $ amount is the price. "
+        f"Mutations: {list(catalog['mutation'])}. Traits: {names}."}, picture(data, mime)])
+    try:
+        parts = [{"text":
+            "Find the traits of the ONE front item. Picture 1 is a zoom of it. Traits show as small icons in a row "
+            "above its name, and as hats, objects or effects on its body. Count the icons in the row and identify "
+            "each one, then check the body and effects. Ignore neighbouring items and the mutation colour. "
+            f"Appearance guide: {LOOKS} Allowed names: {names}. "
+            'Reply with JSON: {"traits": [str]}. Leave out anything you cannot see.'},
+            picture(zoom(data, first["box"]))]
+        if sheet := await icon_sheet(session):
+            parts += [{"text": "Picture 2 is a reference sheet of trait icons with their names."}, picture(sheet)]
+        first["traits"] = (await ask_gemini(session, parts)).get("traits", first.get("traits"))
+    except Exception:
+        log.exception("Zoomed trait check failed, keeping the first reading")
+    # Map spellings such as Comet-struck to Eldorado's, and drop anything Eldorado doesn't list.
+    flat = lambda t: re.sub(r"[^a-z0-9:]", "", str(t).lower())
+    known = {flat(n): n for n in names}
+    first["traits"] = list(dict.fromkeys(known[flat(t)] for t in first.get("traits") or [] if flat(t) in known))
+    return first
 
 
 def build(draft, catalog):
@@ -181,6 +265,13 @@ def build(draft, catalog):
     if account:
         payload["robloxAccountLinkIds"] = [ACCOUNTS[account]]
     return title[:160], payload
+
+
+def to_jpeg(photo):
+    """Re-saves any picture as a real JPEG, whatever its file type claims to be."""
+    out = io.BytesIO()
+    Image.open(io.BytesIO(photo[0])).convert("RGB").save(out, "JPEG", quality=92)
+    return out.getvalue(), "image/jpeg"
 
 
 def image_object(reply):
@@ -233,6 +324,16 @@ class Confirm(ui.LayoutView):
             ("Traits", ", ".join(draft["traits"]) or "None"), ("Income", draft["income"]),
             ("Price", f"${draft['price']:,.2f}"), ("Quantity", draft["quantity"]),
             ("Delivery", f"Automatic from {draft['account']}" if draft["account"] else "Manual, 20 minutes"))))
+        names = sorted(catalog["traits"])
+        for start in range(0, min(len(names), 75), 25):
+            chunk = names[start:start + 25]
+            menu = ui.Select(placeholder=f"Traits {chunk[0]} to {chunk[-1]}"[:150], min_values=0,
+                             max_values=len(chunk), options=[
+                                 discord.SelectOption(label=n, default=n in draft["traits"]) for n in chunk])
+            menu.callback = self.picker(menu, chunk)
+            menu_row = ui.ActionRow()
+            menu_row.add_item(menu)
+            box.add_item(menu_row)
         row = ui.ActionRow()
         for label, style, action in (("Post", discord.ButtonStyle.success, self.post),
                                      ("Edit", discord.ButtonStyle.secondary, self.edit),
@@ -242,6 +343,15 @@ class Confirm(ui.LayoutView):
             row.add_item(button)
         box.add_item(row)
         self.add_item(box)
+
+    def picker(self, menu, chunk):
+        async def changed(interaction):
+            d = dict(self.draft)
+            d["traits"] = [t for t in d["traits"] if t not in chunk] + menu.values
+            view = Confirm(self.api, self.catalog, d, self.photo)
+            self.stop()
+            await interaction.response.edit_message(view=view)
+        return changed
 
     async def interaction_check(self, interaction):
         return interaction.user.id == core.OWNER_ID and not self.busy
@@ -257,7 +367,7 @@ class Confirm(ui.LayoutView):
         self.busy = True  # blocks a double click from posting twice
         await interaction.response.defer()
         try:
-            image = image_object(await self.api.upload(self.photo))
+            image = image_object(await self.api.upload(to_jpeg(self.photo)))
             self.payload["details"]["mainOfferImage"] = image
             self.payload["details"]["offerImages"] = []
             result = await self.api.request("POST", OFFERS, json=self.payload)
