@@ -35,10 +35,12 @@ async def find_links(api):
     data = await api.request("GET", OFFERS + "?gameId=259&category=CustomItem&pageSize=50&pageIndex=1")
     found = {}
     for offer in data["results"]:
+        price = core.money(offer.get("pricePerUnit")) or ""
+        example = f"{(offer.get('offerTitle') or 'listing')[:60]} ({price})"
         for link in offer.get("robloxAccountLinkIds") or [offer.get("robloxAccountLinkId")]:
             if link:
-                found.setdefault(link, offer.get("offerTitle") or "listing")
-    return found
+                found.setdefault(link, []).append(example)
+    return {link: f"{len(t)} listings: " + " / ".join(t[:3]) for link, t in found.items()}
 
 
 def account_for(offer_id):
