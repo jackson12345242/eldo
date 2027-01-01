@@ -206,6 +206,9 @@ async def read_picture(session, data, mime, catalog):
         '{"name": str, "mutation": str or null, "income": str like "1.8B/s", "traits": [str], '
         '"box": [ymin, xmin, ymax, xmax] on 0-1000 covering its icon row, label and whole body}. '
         "Mutation only if written on its label, never from colors. The green $ amount is the price. "
+        "Labels of neighbouring items often overlap the front label. Never merge their text into the name. "
+        "The name must be copied exactly from the brainrot list; the same item is often repeated beside it. "
+        f"Brainrots: {list(catalog['items'])}. "
         f"Mutations: {list(catalog['mutation'])}. Traits: {names}."}, picture(data, mime)])
     try:
         parts = [{"text":
@@ -220,6 +223,11 @@ async def read_picture(session, data, mime, catalog):
         first["traits"] = (await ask_gemini(session, parts)).get("traits", first.get("traits"))
     except Exception:
         log.exception("Zoomed trait check failed, keeping the first reading")
+    # Fix near-misses such as "arama and Madundung" from overlapping labels.
+    real = {n.lower(): n for n in catalog["items"]}
+    close = difflib.get_close_matches(str(first.get("name") or "").lower(), real, n=1, cutoff=0.7)
+    if close:
+        first["name"] = real[close[0]]
     # Map spellings such as Comet-struck to Eldorado's, and drop anything Eldorado doesn't list.
     flat = lambda t: re.sub(r"[^a-z0-9:]", "", str(t).lower())
     known = {flat(n): n for n in names}
