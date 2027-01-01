@@ -208,6 +208,8 @@ def order_card(order, state, old_state=None, preview=False):
     label, color = LABELS.get(state, (state, 0x7289DA))
     offer = order.get("orderOfferDetails") or {}
     item = item_details(offer)
+    if item:  # only for brainrot orders with details
+        item.setdefault("Mutation", "None")
     if preview:
         heading = "🧪 Preview, not a new sale"
     elif old_state is None:
