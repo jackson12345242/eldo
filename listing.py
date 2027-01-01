@@ -105,6 +105,9 @@ async def read_picture(session, data, mime, catalog):
     prompt = ("This is a Steal a Brainrot item screenshot. Reply with JSON only: "
               '{"name": str, "mutation": str or null, "income": str like "1.8B/s", "traits": [str]}. '
               "Only include what you can clearly see. Never guess a trait. "
+              "Read only the label of the front, centered item and ignore its neighbors. "
+              "Set mutation only if the mutation name is written on that label; "
+              "never infer it from colors, otherwise use null. "
               f"Mutations: {list(catalog['mutation'])}. Traits: {list(catalog['traits'])}.")
     body = {"contents": [{"parts": [
                 {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
