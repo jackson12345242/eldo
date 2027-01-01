@@ -183,6 +183,15 @@ def build(draft, catalog):
     return title[:160], payload
 
 
+def image_object(reply):
+    """Turns the upload reply {"localPaths": [small, large, original]} into Eldorado's image fields."""
+    paths = (reply or {}).get("localPaths") or []
+    if len(paths) < 3:
+        raise ValueError(f"Unexpected picture upload reply: {str(reply)[:300]}")
+    names = (p.removeprefix("/offerimages/") for p in paths[:3])
+    return dict(zip(("smallImage", "largeImage", "originalSizeImage"), names))
+
+
 class Edit(ui.Modal, title="Edit listing"):
     def __init__(self, confirm):
         super().__init__()
@@ -248,7 +257,7 @@ class Confirm(ui.LayoutView):
         self.busy = True  # blocks a double click from posting twice
         await interaction.response.defer()
         try:
-            image = await self.api.upload(self.photo)
+            image = image_object(await self.api.upload(self.photo))
             self.payload["details"]["mainOfferImage"] = image
             self.payload["details"]["offerImages"] = []
             result = await self.api.request("POST", OFFERS, json=self.payload)
