@@ -2,6 +2,7 @@
 import asyncio, base64, difflib, io, json, logging, os, re
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands, ui
 
@@ -120,14 +121,19 @@ async def read_picture(session, data, mime, catalog):
     for model, wait in ((AI_MODEL, 0), (AI_MODEL, 3), (BACKUP_MODEL, 0), (BACKUP_MODEL, 5)):
         await asyncio.sleep(wait)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        async with session.post(url, json=body, headers={"x-goog-api-key": AI_KEY}) as r:
-            status = r.status
-            if status == 200:
-                reply = await r.json()
-                break
-            log.warning("Gemini %s returned HTTP %s", model, status)
-            if status not in (429, 500, 503):
-                raise ValueError(f"Picture reading failed (HTTP {status}): {(await r.text())[:300]}")
+        try:
+            async with session.post(url, json=body, headers={"x-goog-api-key": AI_KEY},
+                                    timeout=aiohttp.ClientTimeout(total=25)) as r:
+                status = r.status
+                if status == 200:
+                    reply = await r.json()
+                    break
+                log.warning("Gemini %s returned HTTP %s", model, status)
+                if status not in (429, 500, 503):
+                    raise ValueError(f"Picture reading failed (HTTP {status}): {(await r.text())[:300]}")
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            status = type(e).__name__
+            log.warning("Gemini %s failed: %s", model, status)
     if reply is None:
         raise ValueError(f"Gemini is busy or at its limit (HTTP {status}). Try again soon, "
                          "or run /list with name, income, mutation and traits filled in.")
@@ -250,7 +256,7 @@ class Confirm(ui.LayoutView):
             log.exception("Posting failed")
             self.busy = False
             await interaction.followup.send(
-                f"Couldn’t post: {str(e)[:900]}\nCheck your Eldorado listings before pressing Post again.")
+                f"Couldn’t post: {str(e)[:900] or type(e).__name__}\nCheck your Eldorado listings before pressing Post again.")
             return
         offer_id = (result or {}).get("id")
         if offer_id and self.draft["account"]:
@@ -313,7 +319,7 @@ def setup(client):
             await interaction.followup.send(view=view, file=discord.File(io.BytesIO(data), "item.png"))
         except Exception as e:
             log.exception("/list failed")
-            await interaction.followup.send(f"⚠️ {str(e)[:900]}")
+            await interaction.followup.send(f"⚠️ {str(e)[:900] or type(e).__name__ + ' while making the preview. Try again.'}")
 
     @list_item.autocomplete("account")
     async def accounts_list(interaction, current):
